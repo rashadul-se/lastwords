@@ -1,28 +1,31 @@
 """Application service (facade). UI talks only to this class; business rules stay private."""
 import logging
+import random
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 from app.config import Settings
+from app.domain import zones as Z
 from app.domain.models import (VitalEvent, MedicationEvent, StayEvent, LedgerEvent, PointsEvent,
-                               INCOME_CATEGORIES, EXPENSE_CATEGORIES)
+                               LocationEvent, PhotoEvent, INCOME_CATEGORIES, EXPENSE_CATEGORIES)
 from app.infrastructure.cache import RedisCache
 from app.infrastructure.outbox import Outbox
 from app.infrastructure.postgres import PostgresRepository
+from app.services.imaging import ImageProcessor
 from app.services.insights import InsightEngine
 
 log = logging.getLogger("eldercare")
 _TABLES = {"vital": "vitals", "med": "med_log", "ledger": "ledger"}
 _WELCOME_POINTS, _NIGHT_POINTS, _SPEND_PER_POINT = 50, 10, 100
 _TIERS = ((3000, "Platinum"), (1500, "Gold"), (500, "Silver"), (0, "Member"))
-_CACHE_PREFIXES = ("dash:", "res:", "fin:")
+_CACHE_PREFIXES = ("dash:", "res:", "fin:", "loc:")
 
 
 class CareService:
     def __init__(self, repo: PostgresRepository, cache: RedisCache, outbox: Outbox,
-                 engine: InsightEngine, cfg: Settings):
+                 engine: InsightEngine, cfg: Settings, images: ImageProcessor):
         self.__repo, self.__cache, self.__outbox = repo, cache, outbox
-        self.__engine, self.__cfg = engine, cfg
+        self.__engine, self.__cfg, self.__images = engine, cfg, images
 
     # ================= public API =================
     def status(self) -> dict:
@@ -33,7 +36,7 @@ class CareService:
         return {"INCOME": INCOME_CATEGORIES, "EXPENSE": EXPENSE_CATEGORIES}
 
     def dashboard(self) -> dict:
-        cached = self.__cache.get("dash:v2")
+        cached = self.__cache.get("dash:v3")
         if cached:
             return cached
         risk = self.__engine.daily_risk(self.__repo.vitals_window(14))
@@ -42,7 +45,7 @@ class CareService:
         fin = self.__repo.finance_summary(month, datetime.now(timezone.utc) + timedelta(days=1))
         has = len(risk) > 0
         payload = {
-            "total": total, "in_house": in_house,
+            "total": total, "in_house": in_house, "loc_alerts": len(self.location_alerts()),
             "red": int((risk["level"] == "Red").sum()) if has else 0,
             "amber": int((risk["level"] == "Amber").sum()) if has else 0,
             "income": float(fin.loc[fin.kind == "INCOME", "total"].sum()),
@@ -50,7 +53,7 @@ class CareService:
             "top": risk.head(25)[["resident_id", "risk_score", "level", "reasons"]]
                        .astype({"level": str}).to_dict("records") if has else [],
         }
-        self.__cache.set("dash:v2", payload)
+        self.__cache.set("dash:v3", payload)
         return payload
 
     def residents(self, search: str = "", page: int = 0, size: int = 50) -> pd.DataFrame:
@@ -72,10 +75,10 @@ class CareService:
 
     # ---- admissions ----
     def add_resident(self, name: str, age: int, room: str, conditions: str, diet: str,
-                     checkin_at: datetime | None = None) -> int:
+                     checkin_at: datetime | None = None, photo_consent: bool = False) -> int:
         if not name.strip() or not room.strip() or not (50 <= age <= 120):
             raise ValueError("Name and room are required; age must be 50-120")
-        rid = self.__repo.add_resident(name.strip(), age, room.strip(), conditions, diet)  # needs DB (new id)
+        rid = self.__repo.add_resident(name.strip(), age, room.strip(), conditions, diet, photo_consent)
         self.__cache.invalidate(*_CACHE_PREFIXES)
         if checkin_at:
             self.check_in(rid, checkin_at, online=True)
@@ -104,6 +107,9 @@ class CareService:
         self.__queue("stay", StayEvent(rid, "OUT", when.isoformat()))
         self.__queue("points", PointsEvent(rid, pts, f"Loyalty: {nights} night(s)", when.isoformat()))
         return {"status": self.__flush(online), "nights": nights, "points": pts}
+
+    def recent_stays(self, limit: int = 100) -> pd.DataFrame:
+        return self.__repo.recent_stays(limit)
 
     # ---- finance ----
     def record_transaction(self, rid: int | None, kind: str, category: str, description: str,
@@ -166,6 +172,76 @@ class CareService:
         self.__queue("points", PointsEvent(rid, points, reason.strip()))
         return self.__flush(online)
 
+    # ---- location tracking ----
+    def zone_names(self) -> list[str]:
+        return Z.zone_names() + [Z.OFFSITE]
+
+    def record_location(self, rid: int, zone: str | None = None, lat: float | None = None,
+                        lon: float | None = None, accuracy: float | None = None, source: str = "MANUAL",
+                        when: datetime | None = None, online: bool = True) -> dict:
+        self.__lookup(rid)
+        ev = self.__build_location(rid, zone, lat, lon, accuracy, source, when)
+        self.__queue("location", ev)
+        return {"status": self.__flush(online), "zone": ev.zone}
+
+    def simulate_sweep(self, count: int = 200, online: bool = True) -> dict:
+        """Demo: simulates a beacon sweep (mostly normal zones, occasionally the gate)."""
+        names, weights = Z.zone_names(), [0.03 if z.restricted else 1 for z in Z.ZONES]
+        ids = self.__repo.in_house_ids(count)
+        for rid in ids:
+            self.__queue("location", self.__build_location(rid, random.choices(names, weights)[0],
+                                                           None, None, 5.0, "BEACON", None))
+        return {"moved": len(ids), "status": self.__flush(online)}
+
+    def occupancy(self) -> pd.DataFrame:
+        hit = self.__cache.get("loc:occ")
+        if hit is not None:
+            return pd.DataFrame(hit)
+        df = self.__repo.occupancy()
+        self.__cache.set("loc:occ", df.to_dict("records"), ttl=15)
+        return df
+
+    def live_positions(self) -> pd.DataFrame:
+        hit = self.__cache.get("loc:pos")
+        if hit is not None:
+            return pd.DataFrame(hit)
+        df = self.__repo.live_positions()
+        self.__cache.set("loc:pos", df.to_dict("records"), ttl=15)
+        return df
+
+    def location_alerts(self) -> pd.DataFrame:
+        hit = self.__cache.get("loc:alerts")
+        if hit is not None:
+            return pd.DataFrame(hit)
+        df = self.__repo.location_alerts(Z.restricted_names(), self.__cfg.stale_minutes)
+        self.__cache.set("loc:alerts", df.to_dict("records"), ttl=15)
+        return df
+
+    # ---- photos ----
+    def set_photo_consent(self, rid: int, granted: bool) -> None:
+        self.__repo.set_photo_consent(rid, granted)          # legal record: needs the database
+        self.__outbox.put_kv(f"consent:{rid}", "1" if granted else "0")
+        self.__cache.invalidate("res:")
+
+    def add_photo(self, rid: int, raw: bytes, caption: str = "", zone: str | None = None,
+                  lat: float | None = None, lon: float | None = None, accuracy: float | None = None,
+                  when: datetime | None = None, online: bool = True) -> dict:
+        if not self.__consent(rid):
+            raise ValueError("No photo consent on file (or it cannot be verified offline). "
+                             "Open the resident once while online, or record consent first.")
+        full, thumb = self.__images.process(raw)
+        loc = self.__build_location(rid, zone, lat, lon, accuracy, "PHOTO", when)
+        self.__queue("photo", PhotoEvent(rid, caption.strip()[:200], loc.zone, loc.lat, loc.lon,
+                                         full, thumb, loc.ts))
+        self.__queue("location", loc)                      # a photo also proves where the resident was
+        return {"status": self.__flush(online), "zone": loc.zone, "kb": len(full) * 3 // 4 // 1024}
+
+    def photos(self, rid: int | None = None, zone: str | None = None, limit: int = 24) -> list[dict]:
+        return self.__repo.photos(rid, zone, limit)
+
+    def photo_full(self, event_id: str) -> bytes | None:
+        return self.__repo.photo_full(event_id)
+
     # ---- care events ----
     def record_vital(self, ev: VitalEvent, online: bool = True) -> str:
         self.__validate_vital(ev)
@@ -177,9 +253,6 @@ class CareService:
             raise ValueError("Invalid medication status")
         self.__queue("med", ev)
         return self.__flush(online)
-
-    def recent_stays(self, limit: int = 100) -> pd.DataFrame:
-        return self.__repo.recent_stays(limit)
 
     def sync(self) -> int:
         """Push offline events to PostgreSQL in ordered batches (idempotent)."""
@@ -213,12 +286,11 @@ class CareService:
             rows = [p for _, k, p in batch if k == kind]
             if rows:
                 self.__repo.bulk_insert(table, rows)
-        stays = [p for _, k, p in batch if k == "stay"]
-        if stays:
-            self.__repo.apply_stays(stays)            # order preserved
-        pts = [p for _, k, p in batch if k == "points"]
-        if pts:
-            self.__repo.apply_points(pts)
+        for kind, fn in (("stay", self.__repo.apply_stays), ("points", self.__repo.apply_points),
+                         ("location", self.__repo.apply_locations), ("photo", self.__repo.insert_photos)):
+            rows = [p for _, k, p in batch if k == kind]
+            if rows:
+                fn(rows)                                  # order within a kind is preserved
 
     def __lookup(self, rid: int) -> dict | None:
         """Resident record, or None when the DB is unreachable (offline). Raises if it truly doesn't exist."""
@@ -229,6 +301,28 @@ class CareService:
         if r is None:
             raise ValueError(f"Resident {rid} not found")
         return r
+
+    def __consent(self, rid: int) -> bool:
+        r = self.__lookup(rid)
+        if r is not None:                                   # online: refresh local cache
+            self.__outbox.put_kv(f"consent:{rid}", "1" if r.get("photo_consent") else "0")
+            return bool(r.get("photo_consent"))
+        return self.__outbox.get_kv(f"consent:{rid}") == "1"  # offline: last known value
+
+    def __build_location(self, rid, zone, lat, lon, accuracy, source, when) -> LocationEvent:
+        cfg = self.__cfg
+        when = self.__aware(when or datetime.now(timezone.utc))
+        if lat is not None and lon is not None:
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ValueError("Invalid GPS coordinates")
+            zone = Z.resolve_zone(lat, lon, cfg.centre_lat, cfg.centre_lon)
+        elif zone in Z.zone_names():
+            lat, lon = Z.zone_point(Z.find_zone(zone), cfg.centre_lat, cfg.centre_lon)
+        elif zone == Z.OFFSITE:
+            lat, lon = cfg.centre_lat + 0.01, cfg.centre_lon
+        else:
+            raise ValueError("Choose a zone or provide a GPS position")
+        return LocationEvent(rid, zone, lat, lon, accuracy, source, when.isoformat())
 
     @staticmethod
     def __aware(dt: datetime) -> datetime:
