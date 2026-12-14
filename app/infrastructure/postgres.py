@@ -1,10 +1,10 @@
 """PostgreSQL repository: pooled connections, bulk ops, idempotent inserts."""
-from datetime import datetime, timezone
+from base64 import b64decode
+from contextlib import contextmanager
 import pandas as pd
+from psycopg2 import Binary
+from psycopg2.pool import ThreadedConnectionPool
 from psycopg2.extras import execute_values
-from app.infrastructure.db import ScopedDb
-
-EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS residents(
@@ -13,6 +13,11 @@ ALTER TABLE residents ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'IN';
 ALTER TABLE residents ADD COLUMN IF NOT EXISTS checkin_at TIMESTAMPTZ;
 ALTER TABLE residents ADD COLUMN IF NOT EXISTS checkout_at TIMESTAMPTZ;
 ALTER TABLE residents ADD COLUMN IF NOT EXISTS points INT DEFAULT 0;
+ALTER TABLE residents ADD COLUMN IF NOT EXISTS photo_consent BOOLEAN DEFAULT FALSE;
+ALTER TABLE residents ADD COLUMN IF NOT EXISTS last_zone TEXT;
+ALTER TABLE residents ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+ALTER TABLE residents ADD COLUMN IF NOT EXISTS last_lat DOUBLE PRECISION;
+ALTER TABLE residents ADD COLUMN IF NOT EXISTS last_lon DOUBLE PRECISION;
 CREATE TABLE IF NOT EXISTS vitals(
     event_id TEXT PRIMARY KEY, resident_id INT REFERENCES residents(id), ts TIMESTAMPTZ NOT NULL,
     hr INT, temp REAL, spo2 INT, sleep_hrs REAL, steps INT, mood INT, fluids_ml INT);
@@ -33,6 +38,15 @@ CREATE INDEX IF NOT EXISTS ix_ledger_res ON ledger(resident_id, ts DESC);
 CREATE TABLE IF NOT EXISTS points_log(
     event_id TEXT PRIMARY KEY, resident_id INT REFERENCES residents(id), ts TIMESTAMPTZ NOT NULL,
     points INT NOT NULL, reason TEXT);
+CREATE TABLE IF NOT EXISTS location_log(
+    event_id TEXT PRIMARY KEY, resident_id INT REFERENCES residents(id), ts TIMESTAMPTZ NOT NULL,
+    zone TEXT, lat DOUBLE PRECISION, lon DOUBLE PRECISION, accuracy REAL, source TEXT);
+CREATE INDEX IF NOT EXISTS ix_loc_res_ts ON location_log(resident_id, ts DESC);
+CREATE TABLE IF NOT EXISTS photo_log(
+    event_id TEXT PRIMARY KEY, resident_id INT REFERENCES residents(id), ts TIMESTAMPTZ NOT NULL,
+    zone TEXT, lat DOUBLE PRECISION, lon DOUBLE PRECISION, caption TEXT, mime TEXT,
+    image BYTEA NOT NULL, thumb BYTEA NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_photo_res_ts ON photo_log(resident_id, ts DESC);
 """
 
 _COLS = {
@@ -41,13 +55,25 @@ _COLS = {
     "ledger": ("event_id", "resident_id", "ts", "kind", "category", "description", "amount", "receipt_no"),
     "stays": ("event_id", "resident_id", "checkin_at", "checkout_at"),
     "points_log": ("event_id", "resident_id", "ts", "points", "reason"),
+    "location_log": ("event_id", "resident_id", "ts", "zone", "lat", "lon", "accuracy", "source"),
 }
 
 
 class PostgresRepository:
-    def __init__(self, db: ScopedDb):
-        self._db = db
-        self._conn = db.conn
+    def __init__(self, dsn: str, minconn: int, maxconn: int):
+        self._pool = ThreadedConnectionPool(minconn, maxconn, dsn)
+
+    @contextmanager
+    def _conn(self):
+        conn = self._pool.getconn()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            self._pool.putconn(conn)
 
     # ---- housekeeping ----
     def init_schema(self) -> None:
@@ -71,15 +97,16 @@ class PostgresRepository:
         return self.counts()[0]
 
     # ---- residents ----
-    def insert_residents(self, rows: list[tuple]) -> None:
+    def insert_residents(self, rows: list[tuple]) -> None:     # seed only (photo_consent = TRUE)
         with self._conn() as c, c.cursor() as cur:
-            execute_values(cur, "INSERT INTO residents(name,age,room,conditions,diet,status,checkin_at,points) "
-                                "VALUES %s", rows)
+            execute_values(cur, "INSERT INTO residents(name,age,room,conditions,diet,status,checkin_at,points,"
+                                "photo_consent) VALUES %s", rows, template="(%s,%s,%s,%s,%s,%s,%s,%s,TRUE)")
 
-    def add_resident(self, name, age, room, conditions, diet) -> int:
+    def add_resident(self, name, age, room, conditions, diet, photo_consent=False) -> int:
         with self._conn() as c, c.cursor() as cur:
-            cur.execute("INSERT INTO residents(name,age,room,conditions,diet,status,points) "
-                        "VALUES(%s,%s,%s,%s,%s,'OUT',0) RETURNING id", (name, age, room, conditions, diet))
+            cur.execute("INSERT INTO residents(name,age,room,conditions,diet,status,points,photo_consent) "
+                        "VALUES(%s,%s,%s,%s,%s,'OUT',0,%s) RETURNING id",
+                        (name, age, room, conditions, diet, photo_consent))
             return cur.fetchone()[0]
 
     def get_resident(self, rid: int) -> dict | None:
@@ -93,6 +120,10 @@ class PostgresRepository:
             return pd.read_sql(
                 "SELECT * FROM residents WHERE name ILIKE %s OR room ILIKE %s ORDER BY id OFFSET %s LIMIT %s",
                 c, params=(f"%{search}%", f"%{search}%", offset, limit))
+
+    def set_photo_consent(self, rid: int, flag: bool) -> None:
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute("UPDATE residents SET photo_consent=%s WHERE id=%s", (flag, rid))
 
     # ---- bulk + idempotent event application ----
     def bulk_insert(self, table: str, rows: list[dict]) -> None:
@@ -135,6 +166,23 @@ class PostgresRepository:
                     cur.execute("UPDATE residents SET points=GREATEST(0, COALESCE(points,0)+%s) WHERE id=%s",
                                 (r["points"], r["resident_id"]))
 
+    def apply_locations(self, rows: list[dict]) -> None:
+        self.bulk_insert("location_log", rows)
+        with self._conn() as c, c.cursor() as cur:      # latest fix per resident; ignores out-of-order replays
+            cur.execute(
+                "UPDATE residents r SET last_zone=v.zone, last_seen_at=v.ts, last_lat=v.lat, last_lon=v.lon "
+                "FROM (SELECT DISTINCT ON (resident_id) resident_id, zone, ts, lat, lon FROM location_log "
+                "WHERE event_id = ANY(%s) ORDER BY resident_id, ts DESC) v "
+                "WHERE r.id=v.resident_id AND (r.last_seen_at IS NULL OR r.last_seen_at <= v.ts)",
+                ([r["event_id"] for r in rows],))
+
+    def insert_photos(self, rows: list[dict]) -> None:
+        data = [(r["event_id"], r["resident_id"], r["ts"], r["zone"], r["lat"], r["lon"], r["caption"],
+                 r["mime"], Binary(b64decode(r["image_b64"])), Binary(b64decode(r["thumb_b64"]))) for r in rows]
+        with self._conn() as c, c.cursor() as cur:
+            execute_values(cur, "INSERT INTO photo_log(event_id,resident_id,ts,zone,lat,lon,caption,mime,image,thumb) "
+                                "VALUES %s ON CONFLICT (event_id) DO NOTHING", data)
+
     # ---- reads ----
     def vitals_window(self, days: int) -> pd.DataFrame:
         with self._conn() as c:
@@ -148,9 +196,12 @@ class PostgresRepository:
                        "WHERE resident_id=%s ORDER BY ts",
              "meds": "SELECT ts,drug,status FROM med_log WHERE resident_id=%s ORDER BY ts DESC LIMIT 50",
              "stays": "SELECT checkin_at,checkout_at FROM stays WHERE resident_id=%s ORDER BY checkin_at DESC",
-             "points": "SELECT ts,points,reason FROM points_log WHERE resident_id=%s ORDER BY ts DESC LIMIT 50"}
+             "points": "SELECT ts,points,reason FROM points_log WHERE resident_id=%s ORDER BY ts DESC LIMIT 50",
+             "locations": "SELECT ts,zone,source FROM location_log WHERE resident_id=%s ORDER BY ts DESC LIMIT 50"}
         with self._conn() as c:
-            return {k: pd.read_sql(sql, c, params=(rid,)) for k, sql in q.items()}
+            out = {k: pd.read_sql(sql, c, params=(rid,)) for k, sql in q.items()}
+        out["vitals"]["ts"] = pd.to_datetime(out["vitals"]["ts"])
+        return out
 
     def recent_stays(self, limit: int) -> pd.DataFrame:
         with self._conn() as c:
@@ -180,72 +231,48 @@ class PostgresRepository:
         df["total"] = df["total"].astype(float)
         return df
 
-    # ---- finance reporting (aggregated in SQL: never pulls raw rows) ----
-    def ledger_totals(self, rid: int | None, start, end, unassigned_only: bool = False) -> pd.DataFrame:
-        sql_ = "SELECT kind, category, COALESCE(SUM(amount),0) AS total FROM ledger WHERE ts >= %s AND ts < %s"
-        params: list = [start, end]
-        if rid:
-            sql_ += " AND resident_id=%s"
-            params.append(rid)
-        elif unassigned_only:
-            sql_ += " AND resident_id IS NULL"
-        with self._conn() as c:
-            df = pd.read_sql(sql_ + " GROUP BY kind, category", c, params=params)
-        df["total"] = df["total"].astype(float)
-        return df
+    # ---- location tracking ----
+    def in_house_ids(self, limit: int) -> list[int]:
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute("SELECT id FROM residents WHERE status='IN' ORDER BY random() LIMIT %s", (limit,))
+            return [r[0] for r in cur.fetchall()]
 
-    def ledger_monthly(self, rid: int | None, start, end) -> pd.DataFrame:
-        sql_ = ("SELECT date_trunc('month', ts) AS month, kind, category, SUM(amount) AS total FROM ledger "
-                "WHERE ts >= %s AND ts < %s")
-        params: list = [start, end]
-        if rid:
-            sql_ += " AND resident_id=%s"
-            params.append(rid)
+    def occupancy(self) -> pd.DataFrame:
         with self._conn() as c:
-            df = pd.read_sql(sql_ + " GROUP BY 1,2,3 ORDER BY 1", c, params=params, parse_dates=["month"])
-        df["total"] = df["total"].astype(float)
-        return df
+            return pd.read_sql("SELECT COALESCE(last_zone,'Unknown') AS zone, COUNT(*) AS residents "
+                               "FROM residents WHERE status='IN' GROUP BY 1 ORDER BY 2 DESC", c)
 
-    def guest_days(self, rid: int | None, start, end) -> pd.DataFrame:
-        """Days each guest was in house inside [start, end) - the basis for allocating centre costs."""
-        sql_ = ("SELECT resident_id, SUM(GREATEST(0, EXTRACT(EPOCH FROM (LEAST(COALESCE(checkout_at, %(e)s), %(e)s) "
-                "- GREATEST(checkin_at, %(s)s)))/86400.0)) AS days FROM stays "
-                "WHERE checkin_at < %(e)s AND COALESCE(checkout_at, %(e)s) > %(s)s")
-        params: dict = {"s": start, "e": end}
-        if rid:
-            sql_ += " AND resident_id=%(r)s"
-            params["r"] = rid
+    def live_positions(self) -> pd.DataFrame:
         with self._conn() as c:
-            df = pd.read_sql(sql_ + " GROUP BY resident_id", c, params=params)
-        df["days"] = df["days"].astype(float)
-        return df
+            return pd.read_sql("SELECT id, name, last_zone AS zone, last_lat AS lat, last_lon AS lon, "
+                               "last_seen_at FROM residents WHERE status='IN' AND last_lat IS NOT NULL", c)
 
-    def guest_ledger(self, start, end) -> pd.DataFrame:
-        """Per-guest revenue (excl. deposits) and direct costs (excl. refunds)."""
-        q = ("SELECT l.resident_id, r.name, "
-             "COALESCE(SUM(l.amount) FILTER (WHERE l.kind='INCOME' AND l.category<>'Deposit'),0) AS revenue, "
-             "COALESCE(SUM(l.amount) FILTER (WHERE l.kind='EXPENSE' AND l.category<>'Refund'),0) AS direct_cost "
-             "FROM ledger l JOIN residents r ON r.id=l.resident_id "
-             "WHERE l.ts >= %s AND l.ts < %s GROUP BY l.resident_id, r.name")
-        with self._conn() as c:
-            df = pd.read_sql(q, c, params=[start, end])
-        df[["revenue", "direct_cost"]] = df[["revenue", "direct_cost"]].astype(float)
-        return df
-
-    # ---- guest-data signals for recommendations ----
-    def diet_counts(self) -> pd.DataFrame:
-        with self._conn() as c:
-            return pd.read_sql("SELECT diet, COUNT(*) AS n FROM residents WHERE status='IN' "
-                               "GROUP BY diet ORDER BY n DESC", c)
-
-    def condition_counts(self) -> pd.DataFrame:
-        with self._conn() as c:
-            return pd.read_sql("SELECT conditions, COUNT(*) AS n FROM residents WHERE status='IN' "
-                               "GROUP BY conditions ORDER BY n DESC", c)
-
-    def med_adherence(self, days: int) -> pd.DataFrame:
+    def location_alerts(self, restricted: list[str], stale_minutes: int) -> pd.DataFrame:
         with self._conn() as c:
             return pd.read_sql(
-                "SELECT resident_id, COUNT(*) AS total, COUNT(*) FILTER (WHERE status<>'GIVEN') AS not_given "
-                "FROM med_log WHERE ts > now() - make_interval(days => %s) GROUP BY resident_id",
-                c, params=(days,))
+                "SELECT id, name, conditions, last_zone, last_seen_at, "
+                "CASE WHEN COALESCE(last_zone,'') = ANY(%(r)s) THEN 'In restricted area' "
+                "WHEN last_seen_at IS NULL THEN 'Never located' "
+                "ELSE 'Not seen for ' || ROUND(EXTRACT(EPOCH FROM now()-last_seen_at)/60) || ' min' END AS reason "
+                "FROM residents WHERE status='IN' AND (COALESCE(last_zone,'') = ANY(%(r)s) "
+                "OR last_seen_at IS NULL OR last_seen_at < now() - make_interval(mins => %(m)s)) "
+                "ORDER BY (COALESCE(last_zone,'') = ANY(%(r)s)) DESC, last_seen_at NULLS FIRST LIMIT 200",
+                c, params={"r": restricted, "m": stale_minutes})
+
+    # ---- photos ----
+    def photos(self, rid: int | None, zone: str | None, limit: int) -> list[dict]:
+        sql, params = "SELECT event_id,resident_id,ts,zone,lat,lon,caption,thumb FROM photo_log WHERE TRUE", []
+        if rid:
+            sql += " AND resident_id=%s"; params.append(rid)
+        if zone:
+            sql += " AND zone=%s"; params.append(zone)
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute(sql + " ORDER BY ts DESC LIMIT %s", params + [limit])
+            cols = [d[0] for d in cur.description]
+            return [{**dict(zip(cols, r)), "thumb": bytes(r[-1])} for r in cur.fetchall()]
+
+    def photo_full(self, event_id: str) -> bytes | None:
+        with self._conn() as c, c.cursor() as cur:
+            cur.execute("SELECT image FROM photo_log WHERE event_id=%s", (event_id,))
+            r = cur.fetchone()
+            return bytes(r[0]) if r else None
