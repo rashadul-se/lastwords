@@ -20,7 +20,10 @@ spec:
           image: YOUR_REGISTRY/eldercare:latest
           ports: [{containerPort: 8501}]
           envFrom: [{secretRef: {name: eldercare-secret}}]
-          env: [{name: AUTO_SEED, value: "false"}]
+          env:
+            - {name: AUTO_SEED, value: "false"}
+            - {name: CENTRE_LAT, value: "40.7128"}
+            - {name: CENTRE_LON, value: "-74.0060"}
           resources:
             requests: {cpu: 250m, memory: 384Mi}
             limits: {cpu: "1", memory: 1Gi}
@@ -47,7 +50,7 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: eldercare
-  annotations:   # Streamlit uses websockets: keep a user on one pod
+  annotations:   # Streamlit uses websockets: keep a user on one pod; HTTPS needed for browser GPS/camera
     nginx.ingress.kubernetes.io/affinity: cookie
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
 spec:
