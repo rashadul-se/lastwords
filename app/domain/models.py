@@ -3,6 +3,10 @@ import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 
+INCOME_CATEGORIES = ["Room & Care Fee", "Deposit", "Meal Plan", "Therapy Package", "Donation", "Other Income"]
+EXPENSE_CATEGORIES = ["Staff Salary", "Medication", "Food & Supplies", "Utilities", "Maintenance",
+                      "Refund", "Transport", "Other Expense"]
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -12,8 +16,13 @@ def _id() -> str:
     return uuid.uuid4().hex
 
 
+class _Event:
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 @dataclass(frozen=True)
-class VitalEvent:
+class VitalEvent(_Event):
     resident_id: int
     hr: int
     temp: float
@@ -25,40 +34,26 @@ class VitalEvent:
     ts: str = field(default_factory=_now)
     event_id: str = field(default_factory=_id)   # idempotency key for sync
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass(frozen=True)
-class MedicationEvent:
+class MedicationEvent(_Event):
     resident_id: int
     drug: str
     status: str        # GIVEN | REFUSED | MISSED
     ts: str = field(default_factory=_now)
     event_id: str = field(default_factory=_id)
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
-
-INCOME_CATEGORIES = ["Room & Care Fee", "Deposit", "Meal Plan", "Therapy Package", "Donation", "Other Income"]
-EXPENSE_CATEGORIES = ["Staff Salary", "Medication", "Food & Supplies", "Utilities", "Maintenance",
-                      "Refund", "Transport", "Other Expense"]
-
 
 @dataclass(frozen=True)
-class StayEvent:
+class StayEvent(_Event):
     resident_id: int
-    action: str            # IN | OUT
-    ts: str                # ISO-8601 with timezone
+    action: str        # IN | OUT
+    ts: str
     event_id: str = field(default_factory=_id)
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass(frozen=True)
-class LedgerEvent:
+class LedgerEvent(_Event):
     resident_id: int | None    # None = centre-wide entry
     kind: str                  # INCOME | EXPENSE
     category: str
@@ -68,26 +63,37 @@ class LedgerEvent:
     receipt_no: str = ""
     event_id: str = field(default_factory=_id)
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass(frozen=True)
-class PointsEvent:
+class PointsEvent(_Event):
     resident_id: int
-    points: int            # negative = redemption
+    points: int        # negative = redemption
     reason: str
     ts: str = field(default_factory=_now)
     event_id: str = field(default_factory=_id)
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+
+@dataclass(frozen=True)
+class LocationEvent(_Event):
+    resident_id: int
+    zone: str
+    lat: float
+    lon: float
+    accuracy: float | None
+    source: str        # BEACON | GPS | MANUAL | PHOTO
+    ts: str
+    event_id: str = field(default_factory=_id)
 
 
-# ---- operations domain ----
-INVENTORY_CATEGORIES = ["Food", "Medication", "Cleaning", "Medical supplies", "Maintenance", "Linen"]
-# inventory category -> ledger expense category used when a purchase order is received
-EXPENSE_FOR_INVENTORY = {"Food": "Food & Supplies", "Medication": "Medication", "Cleaning": "Food & Supplies",
-                         "Medical supplies": "Medication", "Maintenance": "Maintenance", "Linen": "Food & Supplies"}
-EMPLOYEE_ROLES = ["Nurse", "Caregiver", "Physiotherapist", "Cook", "Cleaner", "Admin staff"]
-PO_STATUSES = ("ORDERED", "RECEIVED", "CANCELLED")
+@dataclass(frozen=True)
+class PhotoEvent(_Event):
+    resident_id: int
+    caption: str
+    zone: str
+    lat: float
+    lon: float
+    image_b64: str
+    thumb_b64: str
+    ts: str
+    mime: str = "image/jpeg"
+    event_id: str = field(default_factory=_id)
