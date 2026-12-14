@@ -9,6 +9,11 @@ from app.config import Settings
 from app.container import build_service
 from app.domain.models import VitalEvent, MedicationEvent
 
+try:
+    from streamlit_geolocation import streamlit_geolocation   # browser GPS (HTTPS + permission needed)
+except ImportError:
+    streamlit_geolocation = None
+
 st.set_page_config(page_title="Elder Care Centre", page_icon="🏨", layout="wide")
 CFG = Settings()
 TZ = ZoneInfo(CFG.timezone)
@@ -27,6 +32,10 @@ def when_input(label: str, key: str) -> datetime:
     return datetime.combine(d, t, tzinfo=TZ)
 
 
+def day_start(d: date) -> datetime:
+    return datetime.combine(d, datetime.min.time(), tzinfo=TZ)
+
+
 def guarded(fn, *a, **kw):
     try:
         return fn(*a, **kw)
@@ -38,7 +47,8 @@ def guarded(fn, *a, **kw):
 
 care = svc()
 st.sidebar.title("🏨 Care Concierge")
-page = st.sidebar.radio("Go to", ["Dashboard", "Residents", "Admissions", "Finance", "Record care", "Sync"])
+page = st.sidebar.radio("Go to", ["Dashboard", "Residents", "Admissions", "Finance",
+                                  "Location & Photos", "Record care", "Sync"])
 offline = st.sidebar.toggle("Work offline", value=False)
 s = care.status()
 st.sidebar.caption(f"Postgres: {'🟢' if s['postgres'] else '🔴'}  Redis: {'🟢' if s['redis'] else '🔴'}  "
@@ -48,9 +58,10 @@ cur = CFG.currency
 # ---------------------------------------------------------------- Dashboard
 if page == "Dashboard":
     d = care.dashboard()
-    cols = st.columns(6)
+    cols = st.columns(7)
     for col, (lab, val) in zip(cols, [("Residents", d["total"]), ("In house", d["in_house"]),
                                       ("Red alerts", d["red"]), ("Amber", d["amber"]),
+                                      ("Location alerts", d["loc_alerts"]),
                                       (f"Income MTD ({cur})", f"{d['income']:,.0f}"),
                                       (f"Expense MTD ({cur})", f"{d['expense']:,.0f}")]):
         col.metric(lab, val)
@@ -69,9 +80,9 @@ elif page == "Residents":
             p = det["profile"]
             a, b, c, e = st.columns(4)
             a.metric("Status", p["status"]); b.metric("Points", p["points"]); c.metric("Tier", det["tier"])
-            e.metric("Room", p["room"])
+            e.metric("Last seen", p.get("last_zone") or "-")
             st.caption(f"Check-in: {p['checkin_at']}   |   Check-out: {p['checkout_at']}")
-            t1, t2, t3, t4 = st.tabs(["Insights", "Stays", "Points", "Medication"])
+            t1, t2, t3, t4, t5 = st.tabs(["Insights", "Stays", "Points", "Medication", "Locations"])
             with t1:
                 for line in det["insights"]:
                     st.info(line)
@@ -80,6 +91,8 @@ elif page == "Residents":
             t2.dataframe(det["stays"], use_container_width=True, hide_index=True)
             t3.dataframe(det["points"], use_container_width=True, hide_index=True)
             t4.dataframe(det["meds"], use_container_width=True, hide_index=True)
+            t5.caption(f"Photo consent: {'✅ on file' if p.get('photo_consent') else '❌ none'}")
+            t5.dataframe(det["locations"], use_container_width=True, hide_index=True)
 
 # ---------------------------------------------------------------- Admissions
 elif page == "Admissions":
@@ -92,9 +105,11 @@ elif page == "Admissions":
             cond = c1.text_input("Conditions", "None")
             diet = c2.selectbox("Diet", ["Regular", "Diabetic", "Soft", "Low-salt", "Vegetarian"])
             now_in = c3.checkbox("Check in immediately", True)
+            consent = c1.checkbox("Photo consent signed by resident/family", False)
             when = when_input("Check-in", "reg")
             if st.form_submit_button("Register"):
-                rid = guarded(care.add_resident, name, int(age), room, cond, diet, when if now_in else None)
+                rid = guarded(care.add_resident, name, int(age), room, cond, diet,
+                              when if now_in else None, consent)
                 if rid:
                     st.success(f"Registered resident #{rid}" + (" and checked in (+50 welcome points)" if now_in else ""))
     with t2:
@@ -125,7 +140,7 @@ elif page == "Finance":
             c1, c2, c3 = st.columns(3)
             kind = c1.selectbox("Type", ["INCOME", "EXPENSE"])
             rid = c2.number_input("Resident id (0 = centre-wide)", 0, 10**6, 0)
-            amt = c3.number_input(f"Amount ({cur})", 0.0, 10_000_000.0, 0.0, step=10.0)
+            amt = c3.number_input(f"Amount ({cur})", 0.0, 10**7, 0.0, step=10.0)
             cat = c1.selectbox("Category", cats["INCOME"] + cats["EXPENSE"])
             desc = c2.text_input("Description")
             when = when_input("Transaction", "tx")
@@ -133,23 +148,18 @@ elif page == "Finance":
                 e = guarded(care.record_transaction, int(rid) or None, kind, cat, desc, amt, when,
                             online=not offline)
                 if e:
-                    st.session_state["last_tx"] = e          # shown below: buttons other than submit can't live in a form
-        e = st.session_state.get("last_tx")
-        if e:
-            st.success(f"{e['status']} · receipt {e['receipt_no']}" +
-                       (f" · +{e['points']} points" if e["points"] else ""))
-            txt = care.receipt_text(e)
-            st.code(txt)
-            st.download_button("Download receipt", txt, file_name=f"{e['receipt_no']}.txt", key="dl_new")
+                    st.success(f"{e['status']} · receipt {e['receipt_no']}" +
+                               (f" · +{e['points']} points" if e["points"] else ""))
+                    txt = care.receipt_text(e)
+                    st.code(txt)
+                    st.download_button("Download receipt", txt, file_name=f"{e['receipt_no']}.txt")
     with t2:
         c1, c2, c3 = st.columns(3)
         rid = c1.number_input("Resident id (0 = all)", 0, 10**6, 0, key="st_id")
         start = c2.date_input("From", date.today() - timedelta(days=30))
         end = c3.date_input("To", date.today())
         if st.button("Load statement"):
-            st.session_state["stmt"] = guarded(care.statement, int(rid) or None,
-                                               datetime.combine(start, datetime.min.time(), tzinfo=TZ),
-                                               datetime.combine(end, datetime.min.time(), tzinfo=TZ))
+            st.session_state["stmt"] = guarded(care.statement, int(rid) or None, day_start(start), day_start(end))
         stmt = st.session_state.get("stmt")
         if stmt:
             a, b, c = st.columns(3)
@@ -166,11 +176,91 @@ elif page == "Finance":
         c1, c2 = st.columns(2)
         start = c1.date_input("From", date.today().replace(day=1), key="s_from")
         end = c2.date_input("To", date.today(), key="s_to")
-        df = guarded(care.finance_summary, datetime.combine(start, datetime.min.time(), tzinfo=TZ),
-                     datetime.combine(end, datetime.min.time(), tzinfo=TZ))
+        df = guarded(care.finance_summary, day_start(start), day_start(end))
         if df is not None and not df.empty:
             st.dataframe(df, use_container_width=True, hide_index=True)
             st.bar_chart(df.pivot_table(index="category", columns="kind", values="total", fill_value=0))
+
+# ---------------------------------------------------------------- Location & Photos
+elif page == "Location & Photos":
+    st.subheader("📍 Current position (used by Update + Photo tabs)")
+    mode = st.radio("Source", ["Pick zone", "Device GPS"], horizontal=True)
+    if mode == "Pick zone":
+        pos, src = {"zone": st.selectbox("Zone", care.zone_names())}, "MANUAL"
+    else:
+        g = (streamlit_geolocation() or {}) if streamlit_geolocation else {}
+        c1, c2 = st.columns(2)
+        lat = c1.number_input("Latitude", -90.0, 90.0, float(g.get("latitude") or CFG.centre_lat), format="%.6f")
+        lon = c2.number_input("Longitude", -180.0, 180.0, float(g.get("longitude") or CFG.centre_lon), format="%.6f")
+        pos, src = {"lat": lat, "lon": lon, "accuracy": g.get("accuracy")}, "GPS"
+        st.caption("Tap the GPS button to share this device's position (HTTPS + browser permission needed), "
+                   "or type coordinates. The nearest centre zone is matched automatically.")
+
+    t1, t2, t3, t4 = st.tabs(["Live map & alerts", "Update location", "Take photo", "Gallery"])
+    with t1:
+        alerts, occ, live = care.location_alerts(), care.occupancy(), care.live_positions()
+        a, b = st.columns(2)
+        a.metric("Tracked in house", len(live)); b.metric("Alerts", len(alerts))
+        if not alerts.empty:
+            st.error("Residents needing attention")
+            st.dataframe(alerts, use_container_width=True, hide_index=True)
+        c1, c2 = st.columns([2, 1])
+        if not live.empty:
+            c1.map(live[["lat", "lon"]], size=6)
+        if not occ.empty:
+            c2.bar_chart(occ.set_index("zone"))
+        with st.expander("Demo: simulate a beacon sweep"):
+            n = st.number_input("Residents to move", 1, 1000, 200)
+            if st.button("Run sweep"):
+                r = guarded(care.simulate_sweep, int(n), online=not offline)
+                if r:
+                    st.success(f"Moved {r['moved']} residents · {r['status']}")
+    with t2:
+        with st.form("loc"):
+            rid = st.number_input("Resident id", 1, 10**6, 1, key="loc_id")
+            if st.form_submit_button("Save location"):
+                r = guarded(care.record_location, int(rid), source=src, online=not offline, **pos)
+                if r:
+                    st.success(f"Resident #{int(rid)} at **{r['zone']}** · {r['status']}")
+    with t3:
+        rid = st.number_input("Resident id", 1, 10**6, 1, key="ph_id")
+        with st.expander("Photo consent (required before taking photos)"):
+            ok = st.checkbox("Consent signed by resident / legal representative")
+            if st.button("Save consent record"):
+                try:
+                    care.set_photo_consent(int(rid), ok)
+                    st.success("Consent updated")
+                except Exception as e:
+                    st.error(f"Could not save consent (database needed): {e}")
+        shot = st.camera_input("Take a picture")
+        up = st.file_uploader("...or upload from the device", type=["jpg", "jpeg", "png"])
+        cap = st.text_input("Caption", placeholder="Garden walk, birthday party...")
+        if st.button("Save photo with location", type="primary"):
+            f = shot or up
+            if not f:
+                st.warning("Take or upload a picture first")
+            else:
+                r = guarded(care.add_photo, int(rid), f.getvalue(), cap, online=not offline, **pos)
+                if r:
+                    st.success(f"Saved ({r['kb']} KB) · tagged **{r['zone']}** · {r['status']}")
+    with t4:
+        c1, c2 = st.columns(2)
+        frid = c1.number_input("Resident id (0 = all)", 0, 10**6, 0, key="g_id")
+        fz = c2.selectbox("Zone", ["All"] + care.zone_names())
+        items = guarded(care.photos, int(frid) or None, None if fz == "All" else fz, 24) or []
+        cols = st.columns(4)
+        for i, p in enumerate(items):
+            cols[i % 4].image(p["thumb"], caption=f"#{p['resident_id']} · {p['zone']} · "
+                              f"{pd.Timestamp(p['ts']):%m-%d %H:%M} {p['caption'] or ''}")
+        if items:
+            labels = {p["event_id"]: f"#{p['resident_id']} {p['zone']} {pd.Timestamp(p['ts']):%m-%d %H:%M}"
+                      for p in items}
+            pick = st.selectbox("Open full photo", list(labels), format_func=labels.get)
+            if st.button("Open"):
+                st.image(care.photo_full(pick))
+            st.map(pd.DataFrame(items)[["lat", "lon"]], size=8)
+        else:
+            st.info("No photos yet.")
 
 # ---------------------------------------------------------------- Record care
 elif page == "Record care":
