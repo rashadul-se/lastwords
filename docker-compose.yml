@@ -2,17 +2,12 @@ services:
   app:
     build: .
     ports: ["8501:8501"]
-    environment: &env
+    environment:
       DATABASE_URL: postgresql://care:care@db:5432/care
       REDIS_URL: redis://cache:6379/0
-    depends_on: [db, cache]
-  api:
-    build: .
-    command: ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
-    ports: ["8000:8000"]
-    environment:
-      <<: *env
-      PLATFORM_ADMIN_TOKEN: change-me-locally
+      CARE_TZ: UTC
+      CENTRE_LAT: "40.7128"
+      CENTRE_LON: "-74.0060"
     depends_on: [db, cache]
   db:
     image: postgres:16-alpine
