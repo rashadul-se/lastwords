@@ -17,8 +17,7 @@ class Settings:
     centre_name: str = os.getenv("CENTRE_NAME", "Golden Years Care Centre")
     currency: str = os.getenv("CURRENCY", "USD")
     timezone: str = os.getenv("CARE_TZ", "UTC")
-    # ---- multi-organisation platform / API ----
-    platform_schema: str = os.getenv("PLATFORM_SCHEMA", "platform")
-    default_schema: str = os.getenv("CARE_DEFAULT_SCHEMA", "public")   # single-tenant Streamlit app
-    admin_token: str = os.getenv("PLATFORM_ADMIN_TOKEN", "")
-    outbox_dir: str = os.getenv("OUTBOX_DIR", "/tmp")
+    centre_lat: float = float(os.getenv("CENTRE_LAT", "40.7128"))     # set to your centre
+    centre_lon: float = float(os.getenv("CENTRE_LON", "-74.0060"))
+    stale_minutes: int = int(os.getenv("STALE_MINUTES", "60"))        # "not seen" alert threshold
+    max_photo_mb: int = int(os.getenv("MAX_PHOTO_MB", "8"))
