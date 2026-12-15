@@ -140,7 +140,6 @@ elif page == "Finance":
             c1, c2, c3 = st.columns(3)
             kind = c1.selectbox("Type", ["INCOME", "EXPENSE"])
             rid = c2.number_input("Resident id (0 = centre-wide)", 0, 10**6, 0)
-            #amt = c3.number_input(f"Amount ({cur})", 0.0, 10**7, 0.0, step=10.0)
             amt = c3.number_input(f"Amount ({cur})", 0.0, 10_000_000.0, 0.0, step=10.0)
             cat = c1.selectbox("Category", cats["INCOME"] + cats["EXPENSE"])
             desc = c2.text_input("Description")
@@ -148,12 +147,14 @@ elif page == "Finance":
             if st.form_submit_button("Save & issue receipt"):
                 e = guarded(care.record_transaction, int(rid) or None, kind, cat, desc, amt, when,
                             online=not offline)
-                if e:
-                    st.success(f"{e['status']} · receipt {e['receipt_no']}" +
-                               (f" · +{e['points']} points" if e["points"] else ""))
-                    txt = care.receipt_text(e)
-                    st.code(txt)
-                    st.download_button("Download receipt", txt, file_name=f"{e['receipt_no']}.txt")
+                if e:                      # keep result; show it OUTSIDE the form (download_button not allowed in forms)
+                    st.session_state["last_receipt"] = {**e, "text": care.receipt_text(e)}
+        r = st.session_state.get("last_receipt")
+        if r:
+            st.success(f"{r['status']} · receipt {r['receipt_no']}" +
+                       (f" · +{r['points']} points" if r["points"] else ""))
+            st.code(r["text"])
+            st.download_button("Download receipt", r["text"], file_name=f"{r['receipt_no']}.txt", key="dl_new")
     with t2:
         c1, c2, c3 = st.columns(3)
         rid = c1.number_input("Resident id (0 = all)", 0, 10**6, 0, key="st_id")
